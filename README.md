@@ -2,7 +2,7 @@
 
 I'll be going through these changes on the various Pi's I own and make changes and comments where necessary.
 
-# Raspberry Pi Lite operations guide
+# Raspberry Pi Lite Troubleshooting & Configuration Guide
 **Buster · Bookworm · Trixie | SSH administration**
 
 Use this guide on an already-installed Raspberry Pi OS Lite system. Start with sections 1 and 2. Then apply only the sections that address a measured problem or an unwanted feature. Run each shell block on the Pi as your ordinary SSH user unless it says **client**. A planned reboot disconnects both SSH sessions. Reconnect before running the next block.
