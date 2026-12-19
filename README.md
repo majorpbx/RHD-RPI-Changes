@@ -535,7 +535,83 @@ sudo sh -n /etc/dhcpcd.exit-hook
 
 The earlier iw command already set the live value. Leave the network service running. After the next normal reboot or reassociation, verify with the commands below. To undo, remove only the added fragment and restore the original live setting (use `sudo iw dev wlan0 set power_save on` if it was on). [dhcpcd hook manual](https://manpages.debian.org/buster/dhcpcd5/dhcpcd-run-hooks.8.en.html)
 
-## 7. Acceptance check after a planned reboot
+## 7. Disable IPv6 for an IPv4-only deployment (optional)
+
+Use this procedure when the Pi and its required services can operate entirely over IPv4. It applies to Ethernet and Wi-Fi, including the loopback interface. The kernel boot option disables IPv6 sockets, so services that bind only to ::1 or to the IPv6 wildcard address :: may fail to start. This procedure works with both dhcpcd and NetworkManager. [Linux kernel IPv6 parameters](https://docs.kernel.org/networking/ipv6.html)
+
+### 7.1 Prove IPv4 works before touching the boot configuration
+
+On the Pi, identify its IPv4 address and review routes, DNS servers and IPv6 listeners.
+
+```bash
+ip -br -4 address
+ip -4 route
+cat /etc/resolv.conf
+sudo ss -6 -lntup
+```
+
+If resolv.conf lists a local stub resolver, check its upstream servers with `resolvectl status` where available, or `nmcli device show` on NetworkManager. Confirm an IPv4-reachable DNS server and IPv4 connectivity to required VPN, monitoring, storage and application endpoints. Investigate any required listener bound to :: or ::1. Configure the service to listen on the appropriate IPv4 address and test it first.
+
+From a **second terminal on the SSH client**, substitute the Pi's numeric IPv4 address, account and port. Keep your usual jump-host or VPN options if needed.
+
+```bash
+ssh -4 -p 22 youruser@192.0.2.10
+```
+
+Continue from this new login only after it succeeds. If the Pi depends on an IPv6-only management or application path, keep IPv6 enabled until an IPv4 path is working.
+
+### 7.2 Add the kernel option for the next boot
+
+The usual file is /boot/cmdline.txt on Buster and /boot/firmware/cmdline.txt on Bookworm and Trixie. The following block selects the mounted boot partition on stock images, makes a dated backup on that partition and opens the existing file. If neither partition is mounted or your firmware selects a custom command-line file, locate the active file before editing. [Raspberry Pi boot command line](https://www.raspberrypi.com/documentation/computers/configuration.html#configure-the-kernel-command-line)
+
+```bash
+cmdline=
+if mountpoint -q /boot/firmware; then
+    cmdline=/boot/firmware/cmdline.txt
+elif mountpoint -q /boot; then
+    cmdline=/boot/cmdline.txt
+fi
+if [ -n "$cmdline" ] && [ -s "$cmdline" ]; then
+    backup="$cmdline.before-ipv6-$(date +%Y%m%d-%H%M%S)"
+    printf 'Boot file: %s\nBackup: %s\n' "$cmdline" "$backup"
+    sudo cp -- "$cmdline" "$backup" && sudoedit "$cmdline"
+else
+    echo 'Active boot command-line file not found. Stop here.'
+fi
+```
+
+In the editor, append one space and **`ipv6.disable=1`** to the existing line. If an ipv6.disable option already exists, change its value so there is exactly one. Preserve every other boot argument, particularly root= and rootwait. Keep all arguments on one physical line. Save and close the editor.
+
+In the same SSH session, review the change. The diff should show only the IPv6 option changing. The second command must print PASS. Correct any unexpected changes before rebooting.
+
+```bash
+sudo diff -u -- "$backup" "$cmdline"
+awk '{for(i=1;i<=NF;i++){if($i=="ipv6.disable=1") good++; if($i ~ /^ipv6[.]disable=/) total++}} END {ok=(NR==1 && good==1 && total==1); print ok ? "PASS" : "STOP: check boot arguments"; exit !ok}' "$cmdline"
+```
+
+```bash
+sudo reboot
+```
+
+### 7.3 Verify after reboot and restore if necessary
+
+Reconnect with the same client-side ssh -4 command. On the Pi, verify the boot option is present and IPv6 is inactive.
+
+```bash
+tr ' ' '\n' </proc/cmdline | grep -Fx 'ipv6.disable=1'
+ip -6 address show
+ip -6 route show
+ip -4 address show
+systemctl --failed
+```
+
+Expect the first command to print ipv6.disable=1. IPv6 checks should show no addresses or routes, including no ::1 address. Some builds report that the address family is unsupported. Confirm the IPv4 address, then test DNS and the actual application from a client. For example, verify that the monitoring dashboard can still reach the collector by its configured hostname and that fresh samples arrive.
+
+**Rollback over SSH:** Open the same active file with `sudoedit /boot/cmdline.txt` (Buster) or `sudoedit /boot/firmware/cmdline.txt` (Bookworm/Trixie). Remove the added argument, or restore its original value if you changed an existing one. Keep the remaining arguments together on one line and run `sudo reboot`. After reconnecting, use `cat /proc/cmdline` and `ip -6 address show dev lo` to check the restored settings. With normal IPv6 defaults, lo should have ::1/128.
+
+**If SSH is unreachable:** Use a local console to perform the same rollback. If the board cannot boot or no console is available, power it down safely if possible, mount its boot partition on another computer, and edit cmdline.txt at the partition root. If this was the only boot change since the backup, you can instead copy the dated backup over cmdline.txt. Safely eject the medium, return it to the Pi, boot and verify SSH.
+
+## 8. Acceptance check after a planned reboot
 
 Reconnect **from the client** by the same address and port, then open a second fresh login. On the Pi run:
 
