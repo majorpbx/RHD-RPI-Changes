@@ -233,6 +233,8 @@ grep -Ev '^[[:space:]]*(#|$)' /etc/fstab
 
 Use one branch. Check actual free space on the swap file's filesystem. Allow space for the intended file, logs, updates and application growth. The 2 GiB examples assume your current swap is smaller and the filesystem has headroom. On a read-only or overlay-root appliance, confirm changes persist on the writable underlying filesystem before proceeding. If another manager or a dedicated swap partition owns swap, keep that arrangement until you deliberately plan a migration. Avoid live swapoff over SSH on a memory-constrained Pi.
 
+For a system where SD wear is the priority, section 8.4 covers SSD-backed and RAM-only alternatives.
+
 ### A. Buster or Bookworm with dphys-swapfile
 
 Verify the service is enabled at boot, inspect the configured path and size cap, and back up its configuration. The backup command preserves the first backup on reruns.
@@ -442,6 +444,8 @@ Commission that path in person: record normal boot time, cleanly power down, wai
 
 ### 5.5 Keep evidence across boots
 
+If you need previous-boot logs while minimizing SD writes, use durable off-card storage or a verified remote log receiver as described in section 8.3.
+
 ```bash
 sudo journalctl --list-boots
 sudo journalctl -b -1 -k -n 100 --no-pager
@@ -611,7 +615,298 @@ Expect the first command to print ipv6.disable=1. IPv6 checks should show no add
 
 **If SSH is unreachable:** Use a local console to perform the same rollback. If the board cannot boot or no console is available, power it down safely if possible, mount its boot partition on another computer, and edit cmdline.txt at the partition root. If this was the only boot change since the backup, you can instead copy the dated backup over cmdline.txt. Safely eject the medium, return it to the Pi, boot and verify SSH.
 
-## 8. Acceptance check after a planned reboot
+## 8. Reduce writes to the SD card
+
+**Choose the outcome first.** On a collector, move measurements, queues and crash evidence to durable storage before making anything volatile. On a stateless appliance, a RAM-backed root overlay can eliminate routine root-filesystem writes. On a general-purpose Pi, measuring the busiest writer and moving that one workload may achieve most of the benefit with fewer changes. These are alternatives; applying every setting can defeat another goal in this guide.
+
+| Desired outcome | Start here | What survives loss of power |
+|---|---|---|
+| Keep all measurements and diagnostic history | Move the database, logs or whole root to SSD; optionally send logs to another machine | Data successfully committed to the durable destination |
+| Keep the SD writable, with fewer writes | Reduce application writes, use noatime where appropriate, put scratch data in RAM, take swap off the card | Normal persistent files; buffered data depends on the application's commit policy |
+| Protect a fixed-purpose image | RAM-backed overlay, read-only boot partition, no SD-backed swap, separate durable data mount | Base image and writes committed to the separate data mount |
+| Eliminate all runtime writes to the physical SD | Boot and run entirely from supported alternative storage, then remove the SD while powered off | Data on the alternative storage |
+
+### 8.1 Measure the card rather than guessing from directory sizes
+
+Identify the physical card first. USB readers can appear as sdX, onboard slots often as mmcblk0, and Compute Modules can have eMMC. Match size, device tree and mountpoints. A Pi can boot from SD while its root or database already lives elsewhere.
+
+```bash
+lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL
+findmnt -T /
+findmnt -T /var/log
+findmnt -T /tmp
+sudo swapon --show
+```
+
+Set **card** below to the verified whole-device name, without /dev/. Run once at idle and once during a representative collection, backup or update window. For intermittent jobs repeat over their full interval. Save results on your SSH client. Field 7 of the whole-device stat counts 512-byte sectors written. This measures host writes; the SD controller's internal flash writes and wear are usually invisible.
+
+```bash
+card=mmcblk0
+interval=60
+statfile="/sys/block/$card/stat"
+if [ -r "$statfile" ]; then
+    before=$(awk '{print $7}' "$statfile")
+    sleep "$interval"
+    after=$(awk '{print $7}' "$statfile")
+    awk -v a="$before" -v b="$after" -v t="$interval" 'BEGIN {
+        if (b<a) {print "Counter reset; repeat measurement"; exit 1}
+        printf "%.2f MiB written in %d seconds (%.1f KiB/s)\n",(b-a)/2048,t,(b-a)/(2*t)
+    }'
+else
+    echo 'Check the whole-device name with lsblk.'
+fi
+```
+
+Find candidate writers during the same workload. Run optional tools only if installed; pidstat is in sysstat. Installing a diagnostic package itself writes to the card and may add collection jobs. Kernel journal threads can reflect writes initiated earlier by an application. A recently modified file or a large directory is a lead, not a byte counter.
+
+```bash
+command -v pidstat >/dev/null && pidstat -d 2 10
+command -v iotop >/dev/null && sudo iotop -b -o -n 5
+sudo find /var/log /var/lib /var/cache -xdev -type f -mmin -10 -printf '%TY-%Tm-%Td %TH:%TM %p\n' | tail -80
+sudo journalctl --disk-usage
+systemctl list-timers --all --no-pager
+```
+
+For one identified process, set its numeric PID below and compare two samples. write_bytes counts storage I/O attributed to that process across devices. Compare it with the card counter and the location of its output files. [Kernel I/O statistics](https://docs.kernel.org/admin-guide/iostats.html)
+
+```bash
+read -r -p 'Numeric PID to inspect: ' writer
+if [[ "$writer" =~ ^[0-9]+$ ]]; then
+    sudo cat "/proc/$writer/io"
+    sleep 10
+    sudo cat "/proc/$writer/io"
+fi
+```
+
+### 8.2 Eliminate unnecessary application writes at the source
+
+| Frequent writer | Change that reduces writes | Check what you give up |
+|---|---|---|
+| Shelly/NUT or other polling collectors | Separate polling from persistence. Keep alert polling frequent, batch inserts in one transaction, record state transitions plus a periodic heartbeat, or send samples directly to the SQL server. | Decide how many seconds of samples may be lost. If gaps are unacceptable, use a durable SSD queue, a size limit, retry and duplicate handling. Test network loss and replay. |
+| SQLite, RRD, metrics stores and local databases | Put the database, WAL/journal, index, temporary files and spool on SSD. Batch transactions, aggregate older samples and remove redundant indexes. | Preserve the database's durability settings and create a consistent backup. Copying a live SQLite main file alone may miss committed WAL data. |
+| Web/API services and reverse proxies | Reduce successful health-check access logging, repeated debug traces, disk sessions and on-disk response caches. Log errors and state changes. | Keep required audit records. Use RAM only for sessions/cache that can be recreated. |
+| Containers, builds and downloads | Put container data-root, writable volumes, build trees, package/build caches, torrents and download staging on SSD. Cap and rotate container logs or send them remotely. | Moving the image layer alone leaves writable volumes and logs behind. Confirm actual storage paths after restart. |
+| Monitoring agents, shell jobs and custom scripts | Batch status updates, write changed content only, avoid repeatedly touching lock/status files on SD, keep transient PID/socket files under /run and remove redundant jobs. | Preserve locks and single-instance behavior. Retain a durable checkpoint when a reboot must resume work. |
+| Camera, audio and packet recordings | Stream to the destination, shorten retention, use event-triggered capture, or point recording directly at SSD. | Check throughput, recording gaps and what happens if the destination fills or disconnects. |
+
+Shorter retention reduces occupied space. The incoming write rate falls only when fewer bytes are generated or they land off-card. A larger log rotation interval alone still writes each original message.
+
+### 8.3 Choose where logs and crash evidence live
+
+**For freeze investigations:** keep section 5.5's persistent journal on an SSD, or forward logs to a separate receiver and verify receipt before switching the local journal to RAM. A network outage can lose remote messages; a buffered forwarder can also write its queue locally. Point any durable forwarding queue at SSD. For a simple diagnostic capture, run this on the **SSH client**. Replace the destination with your normal Pi login. The file is written on the client and the capture lasts for this session. The Pi account needs journal read access.
+
+```bash
+ssh youruser@192.0.2.10 'journalctl -f --no-pager -o short-iso' > pi-live-journal.log
+```
+
+**For a RAM-only local journal:** check free memory and existing settings. The following new file sorts after section 5.5's 90-lite-history.conf. If the filename exists, preserve it first. A 16 MiB cap is an example for a small Pi. The live journal starts fresh after each reboot.
+
+```bash
+free -h
+sudo install -d -m 0755 /etc/systemd/journald.conf.d
+printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\n' | sudo tee /etc/systemd/journald.conf.d/95-lite-volatile.conf
+sudo systemctl restart systemd-journald
+logger -t sd-write-test 'checking active journal destination'
+sudo journalctl -t sd-write-test -n 1 --no-pager
+sudo journalctl --directory=/run/log/journal -t sd-write-test -n 1 --no-pager
+```
+
+Confirm the test message appears in the runtime journal. Old on-disk journals can remain readable. Roll back by removing only this new file, restarting journald and running `sudo journalctl --flush` if the restored policy is persistent. For persistent logging, set a size limit as in 5.5, reduce noisy sources first, and tune rate limits only if losing repeated messages is acceptable. Log2Ram-style periodic syncing is another compromise: RAM buffers the logs between checkpoints, each sync still writes, and a crash loses the unsynced interval. Check available RAM and whether the tool copies whole files.
+
+**Trace other log paths.** rsyslog, auditd, application loggers, login accounting, Docker and crash dumps can write independently of journald. Inspect actual destinations before changing them. For a managed syslog receiver, use its supported authenticated transport and verify a uniquely tagged test message on that receiver. Preserve authentication and audit history where required. Avoid globally masking /var/log with tmpfs on a running machine; open file descriptors can continue writing to hidden files.
+
+```bash
+systemctl is-active rsyslog auditd
+sudo ls -lh /var/log
+sudo du -sh /var/lib/systemd/coredump /var/crash 2>/dev/null
+sudo grep -RhE '(/var/log/|omfile|omfwd|imjournal)' /etc/rsyslog.conf /etc/rsyslog.d 2>/dev/null
+```
+
+For recurring large core dumps, fix the crashing service and decide whether to keep dumps on SSD. For an individual systemd service you can set `LimitCORE=0` under [Service] via section 5.1's override workflow; piped kernel core handlers may still receive dumps. If systemd-coredump is installed and **no application on this host requires full dumps**, use the system-wide settings below. Undo by removing the new drop-in. Preserve existing settings if the file exists. [Journal storage options](https://www.freedesktop.org/software/systemd/man/251/journald.conf.html) · [Core dump settings](https://www.freedesktop.org/software/systemd/man/latest/coredump.conf.html)
+
+```bash
+cat /proc/sys/kernel/core_pattern
+sudo install -d -m 0755 /etc/systemd/coredump.conf.d
+printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' | sudo tee /etc/systemd/coredump.conf.d/95-lite-no-dumps.conf
+```
+
+### 8.4 Take swap writes off the SD card
+
+**Choose this section or section 4's on-card capacity examples according to your goal.** A larger swap file reserves space. Actual wear comes from paging or zram writeback. Check `vmstat 2 6`, `free -h` and `sudo swapon --show` under load. If swap stays idle, first address larger measured writers.
+
+| Image and manager | Choices |
+|---|---|
+| Buster/Bookworm, dphys-swapfile | Move CONF_SWAPFILE to a mounted SSD, replace SD swap with zram, or disable disk swap at the next boot if RAM is sufficient. |
+| Trixie, rpi-swap | Choose zram for compressed RAM without a backing file, none for no managed swap, or move the [File] Path to durable external storage for disk-backed capacity. |
+| Custom image | Inspect /etc/fstab, swap units, zramctl and kernel command line. An independent swap partition remains active even when another manager is disabled. |
+
+**Trixie RAM-only swap.** This new drop-in overrides the earlier section 4 mechanism while retaining any explicit zram size. Inspect that size and ensure it fits the workload. To select no managed swap, use Mechanism=none instead. Apply via a planned reboot.
+
+```bash
+sudo install -d -m 0755 /etc/rpi/swap.conf.d
+printf '[Main]\nMechanism=zram\n' | sudo tee /etc/rpi/swap.conf.d/95-lite-sd-writes.conf
+sudo reboot
+```
+
+After reconnecting:
+
+```bash
+sudo swapon --show
+zramctl
+for f in /sys/block/zram*/backing_dev; do [ ! -r "$f" ] || cat "$f"; done
+```
+
+Expect only the intended zram swap and no attached backing device for RAM-only operation. Check any additional listed swaps individually. Remove the new drop-in and reboot to restore the prior mechanism. [Raspberry Pi swap manager](https://github.com/raspberrypi/rpi-swap)
+
+**Buster/Bookworm zram.** For a system currently using dphys-swapfile, check package availability on the configured release, confirm there is no other zram manager, and install zram-tools. The package may start immediately. Verify zram is active **before** disabling dphys at next boot. Check memory use at peak. Avoid live swapoff over SSH.
+
+```bash
+apt-cache policy zram-tools
+sudo apt-get install zram-tools
+systemctl status zramswap.service --no-pager
+sudo swapon --show
+```
+
+If the package exposes zramswap.service but it is inactive, use `sudo systemctl enable --now zramswap.service` and recheck. Proceed only after /dev/zram* appears in swapon. Record dphys's original enable state. The following disables its next boot start; the current disk swap can stay active until reboot.
+
+```bash
+systemctl is-enabled dphys-swapfile.service
+sudo systemctl disable dphys-swapfile.service
+sudo reboot
+```
+
+Verify `sudo swapon --show` again after reconnecting. For **no swap**, omit the zram installation and disable dphys only after demonstrating enough RAM for peak workload, updates and tmpfs usage. Watch for OOM kills. To undo the change on a previously enabled dphys system, run `sudo systemctl enable dphys-swapfile.service`; if you added zramswap solely for this change, run `sudo systemctl disable zramswap.service`, reboot and verify restored disk swap. [Debian zram tools](https://manpages.debian.org/bookworm/zram-tools/zramswap.1.en.html)
+
+**Other choices.** On a permanently attached, reliably mounted ext4 SSD, dphys can use `CONF_SWAPFILE=/srv/pi-data/swap`; use section 4's configuration workflow and ensure the manager waits for that mount (section 8.7). For Trixie's generated swap setup, verify the mount precedes backing-file creation on your installed release before selecting a custom Path. If unavailable early, prefer zram-only or an independently managed SSD swap partition. Lowering vm.swappiness on disk swap can reduce paging for some workloads but can increase file-cache churn or memory pressure; measure both. Do not carry a low disk-swap value blindly into zram. Kernel zswap is a compressed cache backed by real swap and can evict to the card. [Kernel zswap documentation](https://docs.kernel.org/admin-guide/mm/zswap.html)
+
+### 8.5 Move temporary files and caches to RAM
+
+Use /run for ephemeral service state. For a systemd service, `RuntimeDirectory=your-service` under [Service] creates /run/your-service with the service's ownership. Point the application's runtime files there. Keep durable checkpoints elsewhere. First check the live filesystem: some images already mount /tmp as tmpfs.
+
+```bash
+findmnt -T /run
+findmnt -T /tmp
+findmnt -T /var/tmp
+free -h
+df -h /run /tmp
+```
+
+**Dedicated scratch mount.** Prefer an empty, application-specific directory. This example creates a 32 MiB shared scratch area with sticky permissions. For private or sensitive data use a dedicated service directory with restricted permissions instead. The cap is a ceiling; tmpfs grows with use. Pick a size that leaves RAM for the kernel, SSH and the workload. Tmpfs can page to SD if SD-backed swap remains active. [Kernel tmpfs documentation](https://docs.kernel.org/filesystems/tmpfs.html)
+
+```bash
+sudo install -d -m 0755 /mnt/pi-scratch
+sudo ls -la /mnt/pi-scratch
+sudo cp -an /etc/fstab /etc/fstab.pre-sd-writes
+sudoedit /etc/fstab
+```
+
+If the directory is empty, add this **fstab entry** once. Preserve existing entries.
+
+```fstab
+tmpfs /mnt/pi-scratch tmpfs rw,nosuid,nodev,mode=1777,size=32M 0 0
+```
+
+```bash
+sudo findmnt --verify && sudo systemctl daemon-reload && sudo mount /mnt/pi-scratch
+findmnt -T /mnt/pi-scratch
+df -h /mnt/pi-scratch
+```
+
+Point a job's scratch setting there or run the job with TMPDIR=/mnt/pi-scratch if it honors TMPDIR. Verify real output is durable. On rollback, stop users of the mount, save any needed files, run `sudo umount /mnt/pi-scratch`, remove its fstab entry, and run `sudo systemctl daemon-reload`.
+
+**System-wide /tmp.** If it is currently on SD and heavy use justifies the change, use the same fstab pattern with /tmp as the target and a workload-tested size. Check the installed tmp.mount unit and existing fstab first; configure only one owner. Apply at a planned reboot to avoid hiding live files. Keep mode=1777. Builds, package tools and applications can exceed a small cap. Leave /var/tmp persistent for programs that expect files to survive a reboot. Other RAM candidates include rebuildable thumbnail, compiler and HTTP caches, lock files and transient download staging. A cold cache can increase network traffic and CPU time. Keep /var/lib/dpkg, SSH host keys, credentials, database directories and unsent queues on durable storage.
+
+### 8.6 Reduce filesystem metadata and background maintenance writes
+
+**Access times.** Check `findmnt -no SOURCE,FSTYPE,OPTIONS /` before changing anything. Raspberry Pi images may already use noatime. On writable ext4, relatime limits access-time updates; noatime eliminates them, including directory access times. Confirm that mail or cleanup software does not require access times. Back up /etc/fstab, run `sudoedit /etc/fstab`, and add noatime to the existing root mount's comma-separated options. Preserve identifiers and fsck fields. Remove a conflicting explicit atime policy. Run `sudo findmnt --verify`, reboot and recheck the live options. Undo by restoring the original options. lazytime is an alternative for workloads that need timestamps but can tolerate delayed on-disk updates.
+
+**Journal and writeback.** For an ext4 scratch volume on stable power, a longer commit interval such as commit=30 can batch metadata commits. Use the same fstab, validation and reboot procedure on that ext4 mount and measure the result. A crash can lose more recent work. Applications that call fsync still force writes. Kernel dirty-page/writeback tuning is global and can turn small writes into long stalls on a low-memory Pi. Keep the defaults on an SSH-only collector unless you have measured the problem and tested the failure behavior. Preserve ext4 journaling, flush/barrier support and database durability. Frequent forced sync commands add traffic and distort measurements. [ext4 mount options](https://docs.kernel.org/admin-guide/ext4.html)
+
+| Background source | Action where applicable |
+|---|---|
+| APT lists, downloads, upgrades and caches | Keep security updates. Consolidate duplicate update jobs, use a LAN package proxy or redirect download archives to SSD. A proxy saves downloads; it does not eliminate local package installation writes. Avoid needless clean/redownload cycles. For read-only appliances use maintenance windows in 8.8. |
+| locate/plocate, man-db, apt-file and content indexes | Check section 2's timer inventory. Exclude large changing data trees from indexes, or disable only an unused indexer's timer and cron equivalent if present. Repeat a search later to verify acceptable results. |
+| sysstat, atop, collectd, monitoring history | Lengthen sampling intervals, cap history, write archives to SSD, or disable an unused recorder. Keep on-demand diagnostic tools available. |
+| fake-hwclock, timesyncd, chrony, DHCP and network state | Inspect actual writers. A functioning RTC and synchronized clock may allow fewer fake-clock saves. A Pi without a backed-up RTC can boot with stale time; keep time synchronization and needed leases. Use installed manuals before changing release-specific timers. |
+| systemd timers with Persistent=true, cron/anacron and service state | Some timestamps implement missed-run recovery. Move a busy workload or change its schedule before sacrificing that behavior. Keep scheduled backups and renewals running. |
+| Shell history, editors, language runtimes | For a disposable Bash session, `unset HISTFILE` stops the normal history save for that session. Redirect compiler caches, Python bytecode caches and editor scratch to RAM/SSD when they are measured writers. Preserve recovery files for important edits. |
+| Backups, synchronization and file scans | Send archives directly off-card, use incremental backups, exclude rebuildable caches and avoid staging a full archive on SD first. Ensure the backup still includes configuration and application state. |
+| Filesystem tools and media selection | Keep free space, clean shutdowns, a stable supply and appropriate endurance-rated media. These help reliability; they do not establish a lower host-write rate. F2FS is a reformat/migration choice for supported data volumes; benchmark the real workload first. Retain normal filesystem checks and avoid treating discard/TRIM as a write counter or universal SD wear fix. |
+
+### 8.7 Keep durable, write-heavy data off-card
+
+Use a separately powered or adequately powered USB SSD, supported NVMe, a remote database, or an appropriate network share. For your **Pi 3 Model B V1.2**, an already-mounted USB SSD for data lets you retain the existing SD boot path without changing boot firmware. For an application requiring local database locking, use local SSD or a database server's network protocol. Verify filesystem and locking requirements before placing database files directly on NFS/SMB.
+
+**Example using an existing ext4 data partition.** Start with a backed-up, already formatted disk. This example never formats a device. Run the following and identify the external partition by UUID, size and model.
+
+```bash
+lsblk -o NAME,TYPE,SIZE,FSTYPE,UUID,MOUNTPOINT,MODEL
+sudo blkid
+sudo install -d -m 0755 /srv/pi-data
+sudo ls -la /srv/pi-data
+sudo cp -an /etc/fstab /etc/fstab.pre-sd-writes
+sudoedit /etc/fstab
+```
+
+For an empty mountpoint, add one **fstab entry**, substituting the actual UUID. The example lets the OS come up for SSH if the data disk is missing. The application must separately require the mount so it cannot silently fill the underlying SD directory.
+
+```fstab
+UUID=REPLACE_WITH_EXT4_UUID /srv/pi-data ext4 defaults,noatime,nofail,x-systemd.device-timeout=15s 0 2
+```
+
+```bash
+sudo findmnt --verify && sudo systemctl daemon-reload && sudo mount /srv/pi-data
+findmnt --mountpoint /srv/pi-data
+df -h /srv/pi-data
+```
+
+Confirm the **exact mountpoint and source UUID** before copying anything. For one service, use its supported backup/export and relocation procedure. Typical order: back up, stop all writers, copy the complete data tree with ownership and permissions, change the application's data path, add its mount dependency, then start and verify. For a normal ext4 file tree the copy can be done with `sudo rsync -aHAX --numeric-ids /actual/source/ /srv/pi-data/appdata/` after substituting real paths and confirming the destination is mounted. Keep the old tree until acceptance. A service that requires its original pathname can use a bind mount from SSD; make the service depend on that exact bind mount as well.
+
+For the service that writes the data, run `sudo systemctl edit YOUR.service` with its actual unit name and add:
+
+```ini
+[Unit]
+RequiresMountsFor=/srv/pi-data
+ConditionPathIsMountPoint=/srv/pi-data
+```
+
+Run `sudo systemctl daemon-reload`, then start the service and confirm it writes fresh records to the SSD. On a subsequent reboot, verify both the mount and the service. In a supervised test, a missing SSD should leave SSH reachable and the dependent service stopped or skipped. For cron jobs/scripts outside systemd, require `mountpoint -q /srv/pi-data || exit 1` before each job. On rollback, stop writers, reconcile data created after migration, restore the old paths and dependencies, then unmount. For a full root migration, deploy a compatible OS to a spare SSD with Raspberry Pi Imager, restore configuration/data and test the board's supported boot path. Keep the original SD intact until you verify SSH, root, swap and application storage. [Raspberry Pi boot and storage documentation](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)
+
+### 8.8 Read-only root, boot protection and maintenance
+
+For maximum reduction on an SD-booted appliance, use a read-only lower root with a RAM overlay, protect the boot partition and take all swap/writeback off-card. A read-only boot partition alone usually saves few writes; a writable root still receives logs and data. A root overlay does not cover independent writable mounts, raw writers or swap. Volatile overlay changes, including passwords, SSH keys, updates and queued samples, disappear after reboot.
+
+1. Finish SSH provisioning, hostname, package updates and application configuration on the writable base. Back up the image. Configure any persistent SSD mount, remote receiver and RAM-only swap first. Test both SSH and the real workload through a reboot.
+2. Run `sudo raspi-config` from SSH. Select **Overlay File System** (typically under **Performance Options**; older Buster menus may place it under **Advanced Options**). Enable the overlay and choose boot-partition write protection. Follow any staged reboot prompts. If the installed Buster tool lacks the option, use a release-compatible tool/image or use the SSD and targeted reductions above. A generic root ro boot flag alone does not supply writable runtime paths.
+3. Reconnect and inspect mounts and swap. Root should show overlay, its lower filesystem should be read-only, and the active boot mount should show ro. Inspect any additional partitions on the SD individually.
+
+```bash
+findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS /
+findmnt -t overlay,ext4,vfat,tmpfs
+findmnt /boot/firmware || findmnt /boot
+lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINT
+sudo swapon --show
+free -h
+df -h /
+```
+
+4. Test the lifecycle using a disposable marker on the overlaid root. The command prints a unique path. Record the path on your SSH client, then reboot.
+
+```bash
+sudo mktemp /etc/pi-overlay-test.XXXXXX
+sudo reboot
+```
+
+5. After reconnecting, run `sudo ls /etc/pi-overlay-test.*` or check the exact recorded path. The test file should be absent. If it remains, remove only the marker you created and inspect the mount setup. Separately verify that a test application record on the designated SSD or remote database **did** survive. Repeat section 8.1's whole-card counter measurement under normal load. A zero result describes the sampled interval.
+6. **Maintenance or rollback:** use `sudo raspi-config` to turn off boot write protection and the overlay, following any required intermediate reboots. Verify a writable, non-overlay root and writable boot mount before updating packages, firmware, passwords or keys. Reboot, verify those changes persisted, then re-enable protection if desired. Run unattended updates only in the writable maintenance workflow. A short overlay test cannot predict RAM exhaustion; monitor free RAM and overlay usage over the appliance's expected uptime.
+
+A fully read-only root without an overlay is also possible for a purpose-built image: provide /run and other required writable state on RAM or external mounts and test every service through boot, rotation and updates. Building a fresh SSD-only or network-boot image on supported hardware avoids ongoing SD wear entirely when no card is present. [Official Raspberry Pi overlay workflow](https://www.raspberrypi.com/tutorials/how-to-use-a-raspberry-pi-in-kiosk-mode/)
+
+### 8.9 Verify the reduction and recovery behavior
+
+Repeat the same whole-card measurement from 8.1 at idle and under peak workload. Include a full timer cycle for periodic writers. Compare MiB per interval, free memory, swap activity and application throughput. Verify after a clean reboot that SSD mounts are active before their writers, SSH works, required historical logs can be retrieved and the newest committed readings survived. For a RAM-only or read-only configuration, also confirm temporary data clears and configuration survives as intended. Keep these results with the client-side baseline so the measurement itself does not become another SD writer.
+
+## 9. Acceptance check after a planned reboot
 
 Reconnect **from the client** by the same address and port, then open a second fresh login. On the Pi run:
 
